@@ -2,9 +2,13 @@
 #include "namespace_config.h"
 #include "epd_fwd_launch_template.h"
 
+namespace FLASH_NAMESPACE {
+
 template<>
 void run_epd_fused_mha_fwd_<cutlass::half_t, 128, false, 11, true>(
     Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
     run_epd_fused_mha_fwd_hdim128<cutlass::half_t, false, 11, true>(
         params_a, params_b, stream);
 }
+
+} // namespace FLASH_NAMESPACE

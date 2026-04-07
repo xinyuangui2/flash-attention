@@ -18,6 +18,8 @@
 #include "flash_fwd_kernel.h"
 #include "epd_fwd_kernel.h"
 
+namespace FLASH_NAMESPACE {
+
 // Reuse arch detection from flash_fwd_launch_template.h
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define EPD_ARCH_SUPPORTS_FLASH
@@ -62,9 +64,10 @@ __global__ void epd_fused_tb_fwd_kernel(
 }
 
 // Reuse the combine kernel from FlashAttention
-DEFINE_FLASH_FORWARD_KERNEL(epd_fwd_splitkv_combine_kernel, int kBlockM, int Log_max_splits, bool Is_even_K) {
+template<typename Kernel_traits, int kBlockM, int Log_max_splits, bool Is_even_K>
+__global__ void epd_fwd_splitkv_combine_kernel(EPD_KERNEL_PARAM_MODIFIER const Flash_fwd_params params) {
     static_assert(Log_max_splits >= 1);
-    FLASH_NAMESPACE::combine_attn_seqk_parallel<Kernel_traits, kBlockM, Log_max_splits, Is_even_K>(params);
+    combine_attn_seqk_parallel<Kernel_traits, kBlockM, Log_max_splits, Is_even_K>(params);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -151,11 +154,13 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
                             C10_CUDA_KERNEL_LAUNCH_CHECK();
 
                         // Split-KV combine for phase_a
+                        // Use 128-thread traits for combine kernel (it asserts kNThreads==128)
                         if (params_a.num_splits > 1) {
-                            constexpr static int kBlockM = Ktraits_a::kHeadDim % 128 == 0 ? 4 : (Ktraits_a::kHeadDim % 64 == 0 ? 8 : 16);
-                            dim3 grid_combine((params_a.b * params_a.h * params_a.seqlen_q + kBlockM - 1) / kBlockM);
+                            using CombineTraits_a = Flash_fwd_kernel_traits<Ktraits_a::kHeadDim, 128, 64, 4, false, false, typename Ktraits_a::Element>;
+                            constexpr static int kBlockM_a = Ktraits_a::kHeadDim % 128 == 0 ? 4 : (Ktraits_a::kHeadDim % 64 == 0 ? 8 : 16);
+                            dim3 grid_combine((params_a.b * params_a.h * params_a.seqlen_q + kBlockM_a - 1) / kBlockM_a);
                             auto launch_combine = [&](auto log_splits) {
-                                epd_fwd_splitkv_combine_kernel<Ktraits_a, kBlockM, decltype(log_splits)::value, IsEvenKConst>
+                                epd_fwd_splitkv_combine_kernel<CombineTraits_a, kBlockM_a, decltype(log_splits)::value, IsEvenKConst>
                                     <<<grid_combine, 128, 0, stream>>>(params_a);
                             };
                             if (params_a.num_splits <= 2) launch_combine(std::integral_constant<int, 1>{});
@@ -169,10 +174,11 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
 
                         // Split-KV combine for phase_b
                         if (params_b.num_splits > 1) {
-                            constexpr static int kBlockM = Ktraits_b::kHeadDim % 128 == 0 ? 4 : (Ktraits_b::kHeadDim % 64 == 0 ? 8 : 16);
-                            dim3 grid_combine((params_b.b * params_b.h * params_b.seqlen_q + kBlockM - 1) / kBlockM);
+                            using CombineTraits_b = Flash_fwd_kernel_traits<Ktraits_b::kHeadDim, 128, 64, 4, false, false, typename Ktraits_b::Element>;
+                            constexpr static int kBlockM_b = Ktraits_b::kHeadDim % 128 == 0 ? 4 : (Ktraits_b::kHeadDim % 64 == 0 ? 8 : 16);
+                            dim3 grid_combine((params_b.b * params_b.h * params_b.seqlen_q + kBlockM_b - 1) / kBlockM_b);
                             auto launch_combine = [&](auto log_splits) {
-                                epd_fwd_splitkv_combine_kernel<Ktraits_b, kBlockM, decltype(log_splits)::value, IsEvenKConst>
+                                epd_fwd_splitkv_combine_kernel<CombineTraits_b, kBlockM_b, decltype(log_splits)::value, IsEvenKConst>
                                     <<<grid_combine, 128, 0, stream>>>(params_b);
                             };
                             if (params_b.num_splits <= 2) launch_combine(std::integral_constant<int, 1>{});
@@ -232,3 +238,5 @@ void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params 
         }
     }
 }
+
+} // namespace FLASH_NAMESPACE

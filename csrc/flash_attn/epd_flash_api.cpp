@@ -1,27 +1,22 @@
 /******************************************************************************
  * EPD-Attention API for vLLM's FlashAttention fork.
  *
- * Adds a fused 2-phase attention entry point alongside the existing FA API.
- * Reuses the same Flash_fwd_params, set_params_fprop, set_params_splitkv.
+ * Python-facing entry point. The CUDA dispatcher (run_epd_fused_mha_fwd)
+ * lives in epd_flash_api.cu to be compiled by nvcc.
  ******************************************************************************/
 
+#include <torch/nn/functional.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <ATen/cuda/CUDAContext.h>
+
+#include "src/namespace_config.h"
 #include "src/flash.h"
 #include "src/static_switch.h"
-#include "src/epd_fwd_launch_template.h"
-
-#include <torch/python.h>
-#include <torch/nn/functional.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <cutlass/numeric_types.h>
-
-#define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
-#define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
-#define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
 namespace FLASH_NAMESPACE {
 
-// Forward-declare from flash_api.cpp (same translation unit won't work, so we redeclare)
+// Forward-declare from flash_api.cpp
 extern void set_params_fprop(Flash_fwd_params &params,
     const size_t b, const size_t seqlen_q, const size_t seqlen_k,
     const size_t seqlen_q_rounded, const size_t seqlen_k_rounded,
@@ -36,32 +31,10 @@ extern std::tuple<at::Tensor, at::Tensor> set_params_splitkv(
     Flash_fwd_params &params, const int batch_size,
     const int num_heads, const int head_size, const int max_seqlen_k, const int max_seqlen_q,
     const int head_size_rounded, const float p_dropout,
-    const int num_splits, cudaDeviceProp *dprops, struct c10::TensorOptions opts, int max_splits);
+    const int num_splits, const int num_sm, struct c10::TensorOptions opts);
 
-// Runtime dispatcher
-void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
-    HEADDIM_SWITCH(params_a.d, [&] {
-        BOOL_SWITCH(params_a.is_causal, Is_causal_a, [&] {
-            BOOL_SWITCH(params_b.num_splits > 1, SplitB, [&] {
-                // Auto-select fusedOp based on workload
-                auto dprops = at::cuda::getCurrentDeviceProperties();
-                int dim_a = params_a.num_splits > 1 ? 64 : 128;
-                int work_a = params_a.b * params_a.h * ((params_a.seqlen_q + dim_a - 1) / dim_a) * params_a.num_splits;
-                int work_b = params_b.b * params_b.h * ((params_b.seqlen_q + 64) / 64) * params_b.num_splits;
-
-                if (params_a.num_splits > 1 || params_b.num_splits > 1) {
-                    run_epd_fused_mha_fwd_<cutlass::half_t, kHeadDim, Is_causal_a, 9, SplitB>(params_a, params_b, stream);
-                } else if (work_a < dprops->multiProcessorCount * 2 && work_b < dprops->multiProcessorCount * 3) {
-                    run_epd_fused_mha_fwd_<cutlass::half_t, kHeadDim, Is_causal_a, 11, SplitB>(params_a, params_b, stream);
-                } else if (work_b >= work_a) {
-                    run_epd_fused_mha_fwd_<cutlass::half_t, kHeadDim, Is_causal_a, 11, SplitB>(params_a, params_b, stream);
-                } else {
-                    run_epd_fused_mha_fwd_<cutlass::half_t, kHeadDim, Is_causal_a, 9, SplitB>(params_a, params_b, stream);
-                }
-            });
-        });
-    });
-}
+// Forward-declare from epd_flash_api.cu
+extern void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream);
 
 // Helper: setup one phase's params (mirrors the setup logic from mha_fwd_kvcache)
 static void setup_phase_params(
@@ -143,9 +116,10 @@ static void setup_phase_params(
     params.is_seqlens_k_cumulative = true;
     params.rotary_dim = 0;
 
+    auto num_sm = dprops->multiProcessorCount;
     std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
         params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
-        head_size_rounded, 0.f, num_splits, dprops, opts, 128);
+        head_size_rounded, 0.f, num_splits, num_sm, opts);
 
     if (paged_KV) {
         params.block_table = block_table.data_ptr<int>();

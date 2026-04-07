@@ -156,6 +156,7 @@ if (FA2_ENABLED)
             csrc/flash_attn/flash_api_sparse.cpp
             csrc/flash_attn/flash_api_torch_lib.cpp
             csrc/flash_attn/epd_flash_api.cpp
+            csrc/flash_attn/epd_flash_api.cu
             ${FA2_GEN_SRCS}
         COMPILE_FLAGS ${VLLM_FA_GPU_FLAGS}
         USE_SABI 3

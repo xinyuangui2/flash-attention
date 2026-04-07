@@ -168,7 +168,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "float softmax_scale, bool is_causal_a, bool is_causal_b, "
             "int window_size_left, int window_size_right, "
             "int num_splits_a, int num_splits_b) -> Tensor[]");
-    ops.impl("epd_fwd_kvcache", torch::kCUDA, &epd_fwd_kvcache);
+    ops.impl("epd_fwd_kvcache", torch::kCUDA, make_pytorch_shim(&epd_fwd_kvcache));
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME);
