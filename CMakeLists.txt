@@ -134,6 +134,8 @@ string(REPLACE "-O2" "-O3" CMAKE_CUDA_FLAGS_RELWITHDEBINFO "${CMAKE_CUDA_FLAGS_R
 
 if (FA2_ENABLED)
     file(GLOB FA2_GEN_SRCS "csrc/flash_attn/src/flash_fwd_*.cu")
+    file(GLOB EPD_GEN_SRCS "csrc/flash_attn/src/epd_fwd_*.cu")
+    list(APPEND FA2_GEN_SRCS ${EPD_GEN_SRCS})
 
     # For CUDA we set the architectures on a per file basis
     if (VLLM_GPU_LANG STREQUAL "CUDA")
@@ -153,6 +155,7 @@ if (FA2_ENABLED)
             csrc/flash_attn/flash_api.cpp
             csrc/flash_attn/flash_api_sparse.cpp
             csrc/flash_attn/flash_api_torch_lib.cpp
+            csrc/flash_attn/epd_flash_api.cpp
             ${FA2_GEN_SRCS}
         COMPILE_FLAGS ${VLLM_FA_GPU_FLAGS}
         USE_SABI 3

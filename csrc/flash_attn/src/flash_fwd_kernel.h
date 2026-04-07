@@ -49,17 +49,19 @@ __forceinline__ __device__ auto get_lse_tile(const Params &params, const int bid
 
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params>
-inline __device__ void compute_attn_1rowblock(const Params &params, const int bidb, const int bidh, const int m_block) {
+inline __device__ void compute_attn_1rowblock(const Params &params, const int bidb, const int bidh, const int m_block,
+                                               const int tidx_override = -1, char *smem_override = nullptr) {
 
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
 
-    // Shared memory.
-    extern __shared__ char smem_[];
+    // Shared memory: use override if provided (for fused scheduling), else default.
+    extern __shared__ char smem_default_[];
+    char *smem_ = smem_override != nullptr ? smem_override : smem_default_;
 
-    // The thread index.
-    const int tidx = threadIdx.x;
+    // Thread index: use override if provided (for fused scheduling), else default.
+    const int tidx = tidx_override >= 0 ? tidx_override : threadIdx.x;
 
     constexpr int kBlockM = Kernel_traits::kBlockM;
     constexpr int kBlockN = Kernel_traits::kBlockN;
@@ -496,17 +498,19 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, typename Params>
-inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, const int bidb, const int bidh, const int m_block, const int n_split_idx, const int num_n_splits) {
+inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, const int bidb, const int bidh, const int m_block, const int n_split_idx, const int num_n_splits,
+                                                       const int tidx_override = -1, char *smem_override = nullptr) {
 
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
 
-    // Shared memory.
-    extern __shared__ char smem_[];
+    // Shared memory: use override if provided (for fused scheduling), else default.
+    extern __shared__ char smem_default_[];
+    char *smem_ = smem_override != nullptr ? smem_override : smem_default_;
 
-    // The thread index.
-    const int tidx = threadIdx.x;
+    // Thread index: use override if provided (for fused scheduling), else default.
+    const int tidx = tidx_override >= 0 ? tidx_override : threadIdx.x;
 
     constexpr int kBlockM = Kernel_traits::kBlockM;
     constexpr int kBlockN = Kernel_traits::kBlockN;

@@ -102,6 +102,31 @@ mha_varlen_fwd_sparse(at::Tensor &q,  // total_q x num_heads x head_size, total_
                       const bool return_softmax,
                       std::optional<at::Generator> gen_);
 
+////////////////////////////// From epd_flash_api.cpp //////////////////////////////
+
+std::vector<at::Tensor>
+epd_fwd_kvcache(
+    at::Tensor &q_a,
+    const at::Tensor &kcache_a,
+    const at::Tensor &vcache_a,
+    std::optional<const at::Tensor> &seqlens_k_a,
+    at::Tensor &q_b,
+    const at::Tensor &kcache_b,
+    const at::Tensor &vcache_b,
+    std::optional<const at::Tensor> &seqlens_k_b,
+    std::optional<const at::Tensor> &k_new_,
+    std::optional<const at::Tensor> &v_new_,
+    std::optional<at::Tensor> &block_table_a_,
+    std::optional<at::Tensor> &block_table_b_,
+    std::optional<const at::Tensor> &cache_batch_idx_,
+    const float softmax_scale,
+    bool is_causal_a,
+    bool is_causal_b,
+    int window_size_left,
+    int window_size_right,
+    int num_splits_a,
+    int num_splits_b);
+
 /**
  *  Torch Library Registration
  */
@@ -135,6 +160,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "bool is_causal, float softcap, bool return_softmax, "
             "Generator? gen) -> Tensor[]");
     ops.impl("varlen_fwd_sparse", torch::kCUDA, &mha_varlen_fwd_sparse);
+
+    ops.def("epd_fwd_kvcache(Tensor! q_a, Tensor kcache_a, Tensor vcache_a, Tensor? seqlens_k_a, "
+            "Tensor! q_b, Tensor kcache_b, Tensor vcache_b, Tensor? seqlens_k_b, "
+            "Tensor? k_new, Tensor? v_new, "
+            "Tensor? block_table_a, Tensor? block_table_b, Tensor? cache_batch_idx, "
+            "float softmax_scale, bool is_causal_a, bool is_causal_b, "
+            "int window_size_left, int window_size_right, "
+            "int num_splits_a, int num_splits_b) -> Tensor[]");
+    ops.impl("epd_fwd_kvcache", torch::kCUDA, &epd_fwd_kvcache);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME);
