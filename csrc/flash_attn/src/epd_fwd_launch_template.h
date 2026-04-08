@@ -113,17 +113,11 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
                         BOOL_SWITCH(IsSplit_b || Append_KV_b || params_b.cache_batch_idx != nullptr || params_b.block_table != nullptr, UseSplit_b, [&] {
                             constexpr static bool ReturnSoftmaxConst = false;
 
-                            // Cached tbAssign buffer (avoid cudaMalloc per call)
+                            // Allocate tbAssign per-call via PyTorch (stream-ordered, no static state)
                             auto numSMs = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-                            static int *tbAssign = nullptr;
-                            static int tbAssign_size = 0;
                             int needed = numSMs + 2;
-                            if (tbAssign == nullptr || tbAssign_size < needed) {
-                                if (tbAssign != nullptr) cudaFree(tbAssign);
-                                cudaMalloc(&tbAssign, sizeof(int) * needed);
-                                tbAssign_size = needed;
-                            }
-                            cudaMemset(tbAssign, 0, sizeof(int) * needed);
+                            auto tbAssign_tensor = torch::zeros({needed}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+                            int *tbAssign = tbAssign_tensor.data_ptr<int>();
 
                             static constexpr int num_threads = Ktraits_a::kNThreads > Ktraits_b::kNThreads
                                 ? Ktraits_a::kNThreads : Ktraits_b::kNThreads;
