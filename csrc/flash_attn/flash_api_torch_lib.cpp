@@ -60,6 +60,21 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
                 bool is_rotary_interleaved,   // if true, rotary combines indices 0 & 1, else indices 0 & rotary_dim / 2
                 int num_splits);
 
+////////////////////////////// From epd_flash_api.cpp //////////////////////////////
+
+std::vector<at::Tensor>
+epd_fwd_kvcache(at::Tensor &q,
+                const at::Tensor &kcache,
+                const at::Tensor &vcache,
+                std::optional<const at::Tensor> &seqlens_k_,
+                std::optional<at::Tensor> &block_table_,
+                std::optional<at::Tensor> &out_,
+                const float softmax_scale,
+                bool is_causal,
+                int window_size_left,
+                int window_size_right,
+                int num_splits);
+
 /////////////////////////// From flash_api_sparse.cpp //////////////////////////
 
 std::vector<at::Tensor>
@@ -135,6 +150,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "bool is_causal, float softcap, bool return_softmax, "
             "Generator? gen) -> Tensor[]");
     ops.impl("varlen_fwd_sparse", torch::kCUDA, &mha_varlen_fwd_sparse);
+
+    ops.def("epd_fwd_kvcache(Tensor! q, Tensor kcache, Tensor vcache, "
+            "Tensor? seqlens_k, Tensor? block_table, Tensor!? out, "
+            "float softmax_scale, bool is_causal, "
+            "int window_size_left, int window_size_right, "
+            "int num_splits) -> Tensor[]");
+    ops.impl("epd_fwd_kvcache", torch::kCUDA, make_pytorch_shim(&epd_fwd_kvcache));
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME);
