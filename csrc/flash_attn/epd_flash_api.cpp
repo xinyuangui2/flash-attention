@@ -44,6 +44,7 @@ static void setup_phase_params(
     const at::Tensor &vcache,
     std::optional<const at::Tensor> &seqlens_k_,
     std::optional<at::Tensor> &block_table_,
+    std::optional<at::Tensor> &out_,
     at::Tensor &out,
     at::Tensor &softmax_lse,
     at::Tensor &softmax_lse_accum,
@@ -52,7 +53,11 @@ static void setup_phase_params(
     bool is_causal,
     int window_size_left,
     int window_size_right,
-    int num_splits
+    int num_splits,
+    bool &was_swapped,
+    int &batch_size_orig,
+    int &seqlen_q_orig,
+    int &num_heads_orig
 ) {
     auto dprops = at::cuda::getCurrentDeviceProperties();
 
@@ -75,18 +80,17 @@ static void setup_phase_params(
     const int num_heads_k = kcache.size(2);
     const int batch_size_c = !paged_KV ? kcache.size(0) : batch_size;
 
+    batch_size_orig = batch_size;
+    seqlen_q_orig = seqlen_q;
+    num_heads_orig = num_heads;
+
     if (seqlen_q == 1) { is_causal = false; }
     if (is_causal) { window_size_right = 0; }
 
-    // GQA head swapping optimization for decode (seqlen_q == 1)
-    const int seqlenq_ngroups_swapped = seqlen_q == 1 && num_heads > num_heads_k
-        && window_size_left < 0 && window_size_right < 0 && head_size_og % 8 == 0;
-    if (seqlenq_ngroups_swapped) {
-        const int ngroups = num_heads / num_heads_k;
-        q = q.reshape({batch_size, num_heads_k, ngroups, head_size_og}).transpose(1, 2);
-        seqlen_q = ngroups;
-        num_heads = num_heads_k;
-    }
+    // Skip GQA head swapping — let the kernel handle GQA natively via h_h_k_ratio.
+    // The swap optimization requires stride adjustments that conflict with the EPD
+    // scheduler's block indexing. Can be revisited once the kernel is verified correct.
+    was_swapped = false;
 
     if (window_size_left >= seqlen_k) { window_size_left = -1; }
     if (window_size_right >= seqlen_k) { window_size_right = -1; }
@@ -98,7 +102,11 @@ static void setup_phase_params(
     const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
 
     auto opts = q.options();
-    out = torch::empty_like(q);
+    if (out_.has_value()) {
+        out = out_.value();
+    } else {
+        out = torch::empty_like(q);
+    }
     softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
 
     set_params_fprop(params,
@@ -111,7 +119,7 @@ static void setup_phase_params(
         softmax_lse.data_ptr(),
         0.f, softmax_scale,
         window_size_left, window_size_right, 0.0,
-        seqlenq_ngroups_swapped, false);
+        false /*seqlenq_ngroups_swapped*/, false);
 
     params.is_seqlens_k_cumulative = true;
     params.rotary_dim = 0;
@@ -153,6 +161,8 @@ epd_fwd_kvcache(
     std::optional<at::Tensor> &block_table_a_,
     std::optional<at::Tensor> &block_table_b_,
     std::optional<const at::Tensor> &cache_batch_idx_,
+    std::optional<at::Tensor> &out_a_,          // pre-allocated output for phase_a
+    std::optional<at::Tensor> &out_b_,          // pre-allocated output for phase_b
     const float softmax_scale,
     bool is_causal_a,
     bool is_causal_b,
@@ -170,14 +180,19 @@ epd_fwd_kvcache(
     at::Tensor out_a, out_b;
     at::Tensor softmax_lse_a, softmax_lse_accum_a, out_accum_a;
     at::Tensor softmax_lse_b, softmax_lse_accum_b, out_accum_b;
+    bool swapped_a = false, swapped_b = false;
+    int bs_a_orig, sq_a_orig, h_a_orig;
+    int bs_b_orig, sq_b_orig, h_b_orig;
 
     setup_phase_params(params_a, q_a, kcache_a, vcache_a, seqlens_k_a, block_table_a_,
-        out_a, softmax_lse_a, softmax_lse_accum_a, out_accum_a,
-        softmax_scale, is_causal_a, window_size_left, window_size_right, num_splits_a);
+        out_a_, out_a, softmax_lse_a, softmax_lse_accum_a, out_accum_a,
+        softmax_scale, is_causal_a, window_size_left, window_size_right, num_splits_a,
+        swapped_a, bs_a_orig, sq_a_orig, h_a_orig);
 
     setup_phase_params(params_b, q_b, kcache_b, vcache_b, seqlens_k_b, block_table_b_,
-        out_b, softmax_lse_b, softmax_lse_accum_b, out_accum_b,
-        softmax_scale, is_causal_b, window_size_left, window_size_right, num_splits_b);
+        out_b_, out_b, softmax_lse_b, softmax_lse_accum_b, out_accum_b,
+        softmax_scale, is_causal_b, window_size_left, window_size_right, num_splits_b,
+        swapped_b, bs_b_orig, sq_b_orig, h_b_orig);
 
     // Handle new K/V for phase_b (decode append)
     at::Tensor k_new, v_new;
@@ -203,6 +218,15 @@ epd_fwd_kvcache(
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     run_epd_fused_mha_fwd(params_a, params_b, stream);
+    cudaDeviceSynchronize();  // DEBUG: force sync to rule out async issues
+
+    // Un-swap GQA output: [bs, ngroups, hk, dim] -> [bs, 1, H, dim]
+    if (swapped_a) {
+        out_a = out_a.transpose(1, 2).reshape({bs_a_orig, 1, h_a_orig, params_a.d});
+    }
+    if (swapped_b) {
+        out_b = out_b.transpose(1, 2).reshape({bs_b_orig, 1, h_b_orig, params_b.d});
+    }
 
     return {out_a, out_b};
 }

@@ -119,6 +119,8 @@ epd_fwd_kvcache(
     std::optional<at::Tensor> &block_table_a_,
     std::optional<at::Tensor> &block_table_b_,
     std::optional<const at::Tensor> &cache_batch_idx_,
+    std::optional<at::Tensor> &out_a_,
+    std::optional<at::Tensor> &out_b_,
     const float softmax_scale,
     bool is_causal_a,
     bool is_causal_b,
@@ -165,6 +167,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "Tensor! q_b, Tensor kcache_b, Tensor vcache_b, Tensor? seqlens_k_b, "
             "Tensor? k_new, Tensor? v_new, "
             "Tensor? block_table_a, Tensor? block_table_b, Tensor? cache_batch_idx, "
+            "Tensor!? out_a, Tensor!? out_b, "
             "float softmax_scale, bool is_causal_a, bool is_causal_b, "
             "int window_size_left, int window_size_right, "
             "int num_splits_a, int num_splits_b) -> Tensor[]");

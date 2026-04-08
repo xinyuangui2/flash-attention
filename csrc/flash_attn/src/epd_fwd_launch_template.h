@@ -123,7 +123,7 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
                                 cudaMalloc(&tbAssign, sizeof(int) * needed);
                                 tbAssign_size = needed;
                             }
-                            cudaMemsetAsync(tbAssign, 0, sizeof(int) * needed, stream);
+                            cudaMemset(tbAssign, 0, sizeof(int) * needed);
 
                             static constexpr int num_threads = Ktraits_a::kNThreads > Ktraits_b::kNThreads
                                 ? Ktraits_a::kNThreads : Ktraits_b::kNThreads;
