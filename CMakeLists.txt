@@ -143,6 +143,11 @@ if (FA2_ENABLED)
         set_gencode_flags_for_srcs(
             SRCS "${FA2_GEN_SRCS}"
             CUDA_ARCHS "${FA2_ARCHS}")
+
+        # EPD fused kernel dispatch (needs same arch flags as FA2)
+        set_gencode_flags_for_srcs(
+            SRCS "csrc/flash_attn/epd_fwd_dispatch.cu"
+            CUDA_ARCHS "${FA2_ARCHS}")
     endif()
 
     define_gpu_extension_target(
@@ -154,6 +159,7 @@ if (FA2_ENABLED)
             csrc/flash_attn/flash_api_sparse.cpp
             csrc/flash_attn/flash_api_torch_lib.cpp
             csrc/flash_attn/epd_flash_api.cpp
+            csrc/flash_attn/epd_fwd_dispatch.cu
             ${FA2_GEN_SRCS}
         COMPILE_FLAGS ${VLLM_FA_GPU_FLAGS}
         USE_SABI 3

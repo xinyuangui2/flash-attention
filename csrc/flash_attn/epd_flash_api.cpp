@@ -49,6 +49,7 @@ extern std::tuple<at::Tensor, at::Tensor> set_params_splitkv(
     const int num_splits, const int num_sm, struct c10::TensorOptions opts);
 
 extern void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split_kernel);
+extern void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // PhaseResult: holds everything needed to launch kernel + un-swap output
@@ -309,22 +310,32 @@ epd_fwd_kvcache(
     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
     TORCH_CHECK(cc_major >= 8, "FlashAttention only supports Ampere GPUs or newer.");
 
-    // --- Phase A: setup + launch ---
+    // --- Phase A: setup ---
     PhaseResult ra = setup_one_phase(
         q_a, kcache_a, vcache_a, seqlens_k_a_, block_table_a_, out_a_,
         softmax_scale, is_causal_a, window_size_left, window_size_right,
         num_splits_a);
 
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-    run_mha_fwd(ra.params, stream, /*force_split_kernel=*/ra.paged_KV);
-
-    // --- Phase B: setup + launch ---
+    // --- Phase B: setup ---
     PhaseResult rb = setup_one_phase(
         q_b, kcache_b, vcache_b, seqlens_k_b_, block_table_b_, out_b_,
         softmax_scale, is_causal_b, window_size_left, window_size_right,
         num_splits_b);
 
-    run_mha_fwd(rb.params, stream, /*force_split_kernel=*/rb.paged_KV);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    // The fused kernel uses Split=true (writes to oaccum) for any phase routed
+    // to the splitkv path.  Paged KV with num_splits<=1 is an edge case where
+    // the splitkv path is needed but oaccum isn't allocated.  Fall back to
+    // serial dispatch for this rare case.
+    const bool paged_nosplit_a = ra.paged_KV && ra.params.num_splits <= 1;
+    const bool paged_nosplit_b = rb.paged_KV && rb.params.num_splits <= 1;
+    if (paged_nosplit_a || paged_nosplit_b) {
+        run_mha_fwd(ra.params, stream, /*force_split_kernel=*/ra.paged_KV);
+        run_mha_fwd(rb.params, stream, /*force_split_kernel=*/rb.paged_KV);
+    } else {
+        run_epd_fused_mha_fwd(ra.params, rb.params, stream);
+    }
 
     // --- Finalize outputs ---
     at::Tensor out_a = finalize_output(ra, out_a_);
