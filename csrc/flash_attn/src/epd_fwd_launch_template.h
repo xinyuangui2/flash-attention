@@ -182,17 +182,25 @@ template<typename T, bool Is_causal_a, bool Is_causal_b, bool UseSplit_a, bool U
 void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
     constexpr static int Headdim = 128;
 
-    // Phase A (prefill/encode): standard large tiles, 4 warps = 128 threads
-    using traits_a = Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>;
+    // Phase B (decode): 1 warp, kBlockM=16, kBlockN=32 → 20 KB smem (non-split only)
+    // Split-KV not supported with 1-warp traits (oaccum copy needs 128 threads).
+    // Excess threads exit early in epd_fwd_kernel.h.
+    static_assert(!UseSplit_b, "1-warp decode traits do not support split-KV");
+    using traits_b = Flash_fwd_kernel_traits<Headdim, 16, 32, 1, false, false, T>;
 
-    if constexpr (UseSplit_b) {
-        // Phase B with split-KV (decode with long context): 64x128 tiles, 4 warps = 128 threads
-        using traits_b = Flash_fwd_kernel_traits<Headdim, 64, 128, 4, false, false, T>;
+    // Phase A tile size depends on GPU's smem capacity:
+    //   A100+ (≥164 KB/SM): standard 128×64 tiles (64 KB) → occupancy 2
+    //   A10G  (100 KB/SM):  smaller 64×64 tiles (48 KB) → occupancy 2
+    auto smem_per_sm = at::cuda::getCurrentDeviceProperties()->sharedMemPerMultiprocessor;
+
+    if (smem_per_sm >= 164 * 1024) {
+        // A100/H100: standard FA2 prefill tiles, no performance penalty
+        using traits_a = Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>;
         run_epd_fused_fwd<traits_a, traits_b, Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
             params_a, params_b, stream);
     } else {
-        // Phase B without split-KV: same traits as A
-        using traits_b = Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>;
+        // A10G/L40: smaller prefill tiles to fit 2 CTAs in 100 KB
+        using traits_a = Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>;
         run_epd_fused_fwd<traits_a, traits_b, Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
             params_a, params_b, stream);
     }

@@ -316,21 +316,21 @@ epd_fwd_kvcache(
         softmax_scale, is_causal_a, window_size_left, window_size_right,
         num_splits_a);
 
-    // --- Phase B: setup ---
+    // --- Phase B: setup (force non-split for 1-warp decode traits) ---
+    // The fused kernel uses 1-warp (32-thread) decode traits for occupancy >= 2.
+    // These traits don't support split-KV (oaccum copy needs 128 threads).
+    // Force num_splits=1 so decode processes full KV range per CTA.
     PhaseResult rb = setup_one_phase(
         q_b, kcache_b, vcache_b, seqlens_k_b_, block_table_b_, out_b_,
         softmax_scale, is_causal_b, window_size_left, window_size_right,
-        num_splits_b);
+        /*num_splits=*/1);
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
-    // The fused kernel uses Split=true (writes to oaccum) for any phase routed
-    // to the splitkv path.  Paged KV with num_splits<=1 is an edge case where
-    // the splitkv path is needed but oaccum isn't allocated.  Fall back to
-    // serial dispatch for this rare case.
+    // Fall back to serial dispatch if phase B uses paged KV (not supported
+    // with 1-warp traits) or phase A has paged KV with num_splits<=1.
     const bool paged_nosplit_a = ra.paged_KV && ra.params.num_splits <= 1;
-    const bool paged_nosplit_b = rb.paged_KV && rb.params.num_splits <= 1;
-    if (paged_nosplit_a || paged_nosplit_b) {
+    if (paged_nosplit_a || rb.paged_KV) {
         run_mha_fwd(ra.params, stream, /*force_split_kernel=*/ra.paged_KV);
         run_mha_fwd(rb.params, stream, /*force_split_kernel=*/rb.paged_KV);
     } else {

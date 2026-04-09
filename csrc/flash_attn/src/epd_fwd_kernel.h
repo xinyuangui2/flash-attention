@@ -148,6 +148,13 @@ inline __device__ void compute_epd_fused_attn(
         // Phase B
         if (linear_block_id >= blocks_b) return;
 
+        // When phase B uses fewer threads than phase A (e.g., 1-warp decode
+        // in a 4-warp CTA), excess threads exit here.  bar.sync in the
+        // compute function will only wait for non-exited threads.
+        if constexpr (Ktraits_b::kNThreads < Ktraits_a::kNThreads) {
+            if (threadIdx.x >= Ktraits_b::kNThreads) return;
+        }
+
         if constexpr (UseSplit_b) {
             const int num_n_splits = params_b.num_splits;
             const int m_block     = linear_block_id % num_mblocks_b;
