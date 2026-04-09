@@ -63,17 +63,26 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
 ////////////////////////////// From epd_flash_api.cpp //////////////////////////////
 
 std::vector<at::Tensor>
-epd_fwd_kvcache(at::Tensor &q,
-                const at::Tensor &kcache,
-                const at::Tensor &vcache,
-                std::optional<const at::Tensor> &seqlens_k_,
-                std::optional<at::Tensor> &block_table_,
-                std::optional<at::Tensor> &out_,
-                const float softmax_scale,
-                bool is_causal,
-                int window_size_left,
-                int window_size_right,
-                int num_splits);
+epd_fwd_kvcache(
+    at::Tensor &q_a,
+    const at::Tensor &kcache_a,
+    const at::Tensor &vcache_a,
+    std::optional<const at::Tensor> &seqlens_k_a_,
+    std::optional<at::Tensor> &block_table_a_,
+    std::optional<at::Tensor> &out_a_,
+    at::Tensor &q_b,
+    const at::Tensor &kcache_b,
+    const at::Tensor &vcache_b,
+    std::optional<const at::Tensor> &seqlens_k_b_,
+    std::optional<at::Tensor> &block_table_b_,
+    std::optional<at::Tensor> &out_b_,
+    const float softmax_scale,
+    bool is_causal_a,
+    bool is_causal_b,
+    int window_size_left,
+    int window_size_right,
+    int num_splits_a,
+    int num_splits_b);
 
 /////////////////////////// From flash_api_sparse.cpp //////////////////////////
 
@@ -151,11 +160,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "Generator? gen) -> Tensor[]");
     ops.impl("varlen_fwd_sparse", torch::kCUDA, &mha_varlen_fwd_sparse);
 
-    ops.def("epd_fwd_kvcache(Tensor! q, Tensor kcache, Tensor vcache, "
-            "Tensor? seqlens_k, Tensor? block_table, Tensor!? out, "
-            "float softmax_scale, bool is_causal, "
+    ops.def("epd_fwd_kvcache(Tensor! q_a, Tensor kcache_a, Tensor vcache_a, "
+            "Tensor? seqlens_k_a, Tensor? block_table_a, Tensor!? out_a, "
+            "Tensor! q_b, Tensor kcache_b, Tensor vcache_b, "
+            "Tensor? seqlens_k_b, Tensor? block_table_b, Tensor!? out_b, "
+            "float softmax_scale, bool is_causal_a, bool is_causal_b, "
             "int window_size_left, int window_size_right, "
-            "int num_splits) -> Tensor[]");
+            "int num_splits_a, int num_splits_b) -> Tensor[]");
     ops.impl("epd_fwd_kvcache", torch::kCUDA, make_pytorch_shim(&epd_fwd_kvcache));
 }
 
