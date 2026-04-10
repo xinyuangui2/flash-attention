@@ -179,7 +179,7 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
         launch_splitkv_combine<Ktraits_a>(params_a, stream);
     }
     if constexpr (UseSplit_b) {
-        launch_splitkv_combine<Ktraits_b>(params_b, stream);
+        launch_splitkv_combine<Ktraits_a>(params_b, stream);
     }
 }
 
@@ -191,10 +191,8 @@ template<typename T, bool Is_causal_a, bool Is_causal_b, bool UseSplit_a, bool U
 void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
     constexpr static int Headdim = 128;
 
-    // Phase B (decode): 1 warp, kBlockM=16, kBlockN=32 → 20 KB smem (non-split only)
-    // Split-KV not supported with 1-warp traits (oaccum copy needs 128 threads).
+    // Phase B (decode): 1 warp, kBlockM=16, kBlockN=32 → 20 KB smem
     // Excess threads exit early in epd_fwd_kernel.h.
-    static_assert(!UseSplit_b, "1-warp decode traits do not support split-KV");
     using traits_b = Flash_fwd_kernel_traits<Headdim, 16, 32, 1, false, false, T>;
 
     // Phase A tile size depends on GPU's smem capacity:

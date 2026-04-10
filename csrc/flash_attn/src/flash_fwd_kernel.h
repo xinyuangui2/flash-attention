@@ -1033,7 +1033,10 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
 
     // sOaccum is larger than sQ, so we need to syncthreads here
     // TODO: allocate enough smem for sOaccum
-    if constexpr (Split) { __syncthreads(); }
+    if constexpr (Split) {
+        if constexpr (Kernel_traits::kNWarps == 1) { __syncwarp(); }
+        else { __syncthreads(); }
+    }
 
     cute::copy(smem_tiled_copy_Oaccum, taccOrOaccum, taccOsOaccum);
 
@@ -1057,7 +1060,8 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params &params, cons
     Tensor tOsOaccum = gmem_thr_copy_Oaccum.partition_S(sOaccum);        // ((Atom,AtomNum),ATOM_M,ATOM_N)
     Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_D(gOaccum);
 
-    __syncthreads();
+    if constexpr (Kernel_traits::kNWarps == 1) { __syncwarp(); }
+    else { __syncthreads(); }
 
     Tensor tOrOaccum = make_tensor<ElementO>(shape(tOgOaccum));
     cute::copy(gmem_tiled_copy_Oaccum, tOsOaccum, tOrOaccum);
