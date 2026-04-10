@@ -115,8 +115,8 @@ template<typename Ktraits_a, typename Ktraits_b,
 void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
     static_assert(!Ktraits_b::Is_Q_in_regs, "SplitKV implementation does not support Is_Q_in_regs");
     static_assert(!Ktraits_b::Share_Q_K_smem, "SplitKV implementation does not support Share_Q_K_smem");
-    static_assert(Ktraits_a::kNThreads == Ktraits_b::kNThreads,
-        "EPD fused kernel requires both phases to have the same thread count");
+    static_assert(Ktraits_a::kNThreads >= Ktraits_b::kNThreads,
+        "Phase A must have >= threads than phase B");
 
     const int num_m_block_a = (params_a.seqlen_q + Ktraits_a::kBlockM - 1) / Ktraits_a::kBlockM;
     const int num_m_block_b = (params_b.seqlen_q + Ktraits_b::kBlockM - 1) / Ktraits_b::kBlockM;
@@ -145,8 +145,13 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
     cudaMemsetAsync(tbAssign, 0, sizeof(int) * (numSMs + 2), stream);
 
     constexpr int num_threads = Ktraits_a::kNThreads;
-    dim3 grid(blocks_a + blocks_b, 1, 1);
-    size_t smem_size = std::max(Ktraits_a::kSmemSize, Ktraits_b::kSmemSize);
+    // blk_factor: how many virtual decode CTAs fit per physical CTA
+    constexpr int blk_factor_b = Ktraits_a::kNThreads / Ktraits_b::kNThreads;
+    const int slots_b = (blocks_b + blk_factor_b - 1) / blk_factor_b;
+    dim3 grid(blocks_a + slots_b, 1, 1);
+    // smem must fit all virtual CTAs for decode, or one prefill CTA
+    size_t smem_size = std::max((size_t)Ktraits_a::kSmemSize,
+                                (size_t)Ktraits_b::kSmemSize * blk_factor_b);
 
     BOOL_SWITCH(is_even_MN_a, IsEvenMNConst_a, [&] {
         BOOL_SWITCH(is_even_MN_b, IsEvenMNConst_b, [&] {
@@ -169,9 +174,13 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
         });
     });
 
-    // Split-KV combine for each phase
-    launch_splitkv_combine<Ktraits_a>(params_a, stream);
-    launch_splitkv_combine<Ktraits_b>(params_b, stream);
+    // Split-KV combine for each phase (only if using split path)
+    if constexpr (UseSplit_a) {
+        launch_splitkv_combine<Ktraits_a>(params_a, stream);
+    }
+    if constexpr (UseSplit_b) {
+        launch_splitkv_combine<Ktraits_b>(params_b, stream);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -8,6 +8,10 @@
  * assigned to exactly one phase by a proportional SM-aware scheduler with
  * work stealing.
  *
+ * Phase B supports blk_factor > 1: when Ktraits_b has fewer threads than
+ * Ktraits_a, multiple "virtual CTAs" are packed per physical CTA. Each
+ * virtual CTA gets its own tidx and smem region.
+ *
  * Based on POD-Attention (Tri Dao, Microsoft) and the deprecated EPD kernel
  * in epd_attn/deprecated/.
  ******************************************************************************/
@@ -18,20 +22,6 @@
 
 namespace epd {
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-// EPD 2-phase fused TB scheduler + dispatch
-//
-// Template parameters:
-//   Ktraits_a / Ktraits_b   — kernel traits for each phase (tile sizes, warps)
-//   Is_causal_a / _b        — causal masking per phase
-//   Is_even_MN_a / _b       — whether seq lengths are multiples of tile sizes
-//   UseSplit_a / _b          — whether to use split-KV path (paged KV, long context)
-//
-// Simplifications vs old kernel:
-//   - No blk_factor (both phases use 128 threads)
-//   - No dropout, alibi, softcap, rotary
-//   - Is_even_K always true (hdim=128)
-//   - No Append_KV
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<typename Ktraits_a, typename Ktraits_b,
@@ -50,9 +40,14 @@ inline __device__ void compute_epd_fused_attn(
     const int num_mblocks_a = (params_a.seqlen_q + Ktraits_a::kBlockM - 1) / Ktraits_a::kBlockM;
     const int num_mblocks_b = (params_b.seqlen_q + Ktraits_b::kBlockM - 1) / Ktraits_b::kBlockM;
 
-    // Both phases use the same thread count (no blk_factor needed)
-    static_assert(Ktraits_a::kNThreads == Ktraits_b::kNThreads,
-        "EPD fused kernel requires both phases to have the same thread count");
+    // Phase A determines the physical CTA thread count.
+    // Phase B may use fewer threads → blk_factor packs multiple virtual CTAs.
+    static_assert(Ktraits_a::kNThreads >= Ktraits_b::kNThreads,
+        "Phase A must have >= threads than phase B");
+    static_assert(Ktraits_a::kNThreads % Ktraits_b::kNThreads == 0,
+        "Phase A threads must be a multiple of phase B threads");
+
+    static constexpr int blk_factor_b = Ktraits_a::kNThreads / Ktraits_b::kNThreads;
 
     const int blocks_a = UseSplit_a
         ? num_mblocks_a * params_a.num_splits * params_a.b * params_a.h
@@ -60,6 +55,10 @@ inline __device__ void compute_epd_fused_attn(
     const int blocks_b = UseSplit_b
         ? num_mblocks_b * params_b.num_splits * params_b.b * params_b.h
         : num_mblocks_b * params_b.b * params_b.h;
+
+    // With blk_factor, each physical CTA handles blk_factor_b decode blocks.
+    // The scheduler works in "slots" (physical CTA count).
+    const int slots_b = (blocks_b + blk_factor_b - 1) / blk_factor_b;
 
     // --- Step 2: Thread 0 runs the SM-aware scheduler ---
 
@@ -72,28 +71,24 @@ inline __device__ void compute_epd_fused_attn(
         asm volatile("mov.u32 %0, %nsmid;" : "=r"(num_SMs));
         asm volatile("mov.u32 %0, %smid;"  : "=r"(smid));
 
-        const int slots_a = blocks_a;
-        const int slots_b = blocks_b;
+        const int slots_a = blocks_a;  // blk_factor_a is always 1
 
         // Proportional scheduling: interleave a/b in proportion to workload
         if (slots_a > 0 && slots_b > 0) {
             if (slots_a <= slots_b) {
-                // More b work: assign 1 a-op per (slots_b/slots_a) b-ops
                 const int total_tags = slots_b / slots_a + 1;
                 op = (atomicAdd(&tbAssign[smid], 1) % total_tags);
                 op = (op > 0) ? 1 : 0;
             } else {
-                // More a work: assign (slots_a/slots_b) a-ops per 1 b-op
                 const int a_tags = slots_a / slots_b;
                 op = (atomicAdd(&tbAssign[smid], 1) % (a_tags + 1));
                 op = (op < a_tags) ? 0 : 1;
             }
         } else {
-            // Only one phase has work
             op = (slots_a > 0) ? 0 : 1;
         }
 
-        // Grab the next block ID for the chosen phase
+        // Grab the next slot for the chosen phase
         linear_block_id = atomicAdd(&tbAssign[num_SMs + op], 1);
 
         // Work stealing: if chosen phase is exhausted, switch to the other
@@ -118,7 +113,7 @@ inline __device__ void compute_epd_fused_attn(
     // --- Step 3: Dispatch to the assigned phase ---
 
     if (op == 0) {
-        // Phase A
+        // Phase A — all threads participate (blk_factor_a = 1)
         if (linear_block_id >= blocks_a) return;
 
         if constexpr (UseSplit_a) {
@@ -145,38 +140,37 @@ inline __device__ void compute_epd_fused_attn(
                 (params_a, bidb, bidh, m_block);
         }
     } else {
-        // Phase B
-        if (linear_block_id >= blocks_b) return;
+        // Phase B — with blk_factor: each warp is a virtual CTA
+        // linear_block_id is a "slot" index; expand to per-virtual-CTA block IDs.
+        const int virt_id = threadIdx.x / Ktraits_b::kNThreads;  // which virtual CTA (0..blk_factor-1)
+        const int tidx = threadIdx.x % Ktraits_b::kNThreads;     // remapped thread index
+        char *smem_b = smem_ + virt_id * Ktraits_b::kSmemSize;   // per-virtual-CTA smem region
+        const int virt_block_id = linear_block_id * blk_factor_b + virt_id;
 
-        // When phase B uses fewer threads than phase A (e.g., 1-warp decode
-        // in a 4-warp CTA), excess threads exit here.  bar.sync in the
-        // compute function will only wait for non-exited threads.
-        if constexpr (Ktraits_b::kNThreads < Ktraits_a::kNThreads) {
-            if (threadIdx.x >= Ktraits_b::kNThreads) return;
-        }
+        if (virt_block_id >= blocks_b) return;
 
         if constexpr (UseSplit_b) {
             const int num_n_splits = params_b.num_splits;
-            const int m_block     = linear_block_id % num_mblocks_b;
-            const int n_split_idx = (linear_block_id / num_mblocks_b) % num_n_splits;
-            const int bidb        = (linear_block_id / num_mblocks_b / num_n_splits) % params_b.b;
-            const int bidh        = (linear_block_id / num_mblocks_b / num_n_splits / params_b.b);
+            const int m_block     = virt_block_id % num_mblocks_b;
+            const int n_split_idx = (virt_block_id / num_mblocks_b) % num_n_splits;
+            const int bidb        = (virt_block_id / num_mblocks_b / num_n_splits) % params_b.b;
+            const int bidh        = (virt_block_id / num_mblocks_b / num_n_splits / params_b.b);
 
             FLASH_NAMESPACE::compute_attn_1rowblock_splitkv<Ktraits_b,
                 Is_causal_b, /*Is_local=*/false, /*Has_alibi=*/false,
                 Is_even_MN_b, /*Is_even_K=*/true, /*Is_softcap=*/false,
                 /*Split=*/true, /*Append_KV=*/false>
-                (params_b, bidb, bidh, m_block, n_split_idx, num_n_splits);
+                (params_b, bidb, bidh, m_block, n_split_idx, num_n_splits, tidx, smem_b);
         } else {
-            const int m_block = linear_block_id % num_mblocks_b;
-            const int bidb    = (linear_block_id / num_mblocks_b) % params_b.b;
-            const int bidh    = (linear_block_id / num_mblocks_b / params_b.b);
+            const int m_block = virt_block_id % num_mblocks_b;
+            const int bidb    = (virt_block_id / num_mblocks_b) % params_b.b;
+            const int bidh    = (virt_block_id / num_mblocks_b / params_b.b);
 
             FLASH_NAMESPACE::compute_attn_1rowblock<Ktraits_b,
                 /*Is_dropout=*/false, Is_causal_b, /*Is_local=*/false,
                 /*Has_alibi=*/false, Is_even_MN_b, /*Is_even_K=*/true,
                 /*Is_softcap=*/false, /*Return_softmax=*/false>
-                (params_b, bidb, bidh, m_block);
+                (params_b, bidb, bidh, m_block, tidx, smem_b);
         }
     }
 }
