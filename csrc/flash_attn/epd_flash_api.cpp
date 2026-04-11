@@ -49,7 +49,7 @@ extern std::tuple<at::Tensor, at::Tensor> set_params_splitkv(
     const int num_splits, const int num_sm, struct c10::TensorOptions opts);
 
 extern void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split_kernel);
-extern void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream);
+extern void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream, int *tbAssign, int numSMs);
 
 // ---------------------------------------------------------------------------
 // PhaseResult: holds everything needed to launch kernel + un-swap output
@@ -334,7 +334,14 @@ epd_fwd_kvcache(
         run_mha_fwd(ra.params, stream, /*force_split_kernel=*/ra.paged_KV);
         run_mha_fwd(rb.params, stream, /*force_split_kernel=*/rb.paged_KV);
     } else {
-        run_epd_fused_mha_fwd(ra.params, rb.params, stream);
+        // Allocate tbAssign as a zeroed torch tensor. It stays alive until
+        // this function returns. Torch's caching allocator ensures the memory
+        // won't be reused until kernels on the same stream complete.
+        int numSMs = get_num_sm(get_current_device());
+        auto tbAssign_tensor = torch::zeros({numSMs + 2},
+            torch::dtype(torch::kInt32).device(q_a.device()));
+        run_epd_fused_mha_fwd(ra.params, rb.params, stream,
+            tbAssign_tensor.data_ptr<int>(), numSMs);
     }
 
     // --- Finalize outputs ---

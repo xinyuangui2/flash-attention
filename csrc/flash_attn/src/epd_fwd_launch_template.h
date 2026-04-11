@@ -112,7 +112,7 @@ void launch_splitkv_combine(Flash_fwd_params &params, cudaStream_t stream) {
 template<typename Ktraits_a, typename Ktraits_b,
     bool Is_causal_a, bool Is_causal_b,
     bool UseSplit_a, bool UseSplit_b>
-void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
+void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream, int *tbAssign, int numSMs) {
     static_assert(!Ktraits_b::Is_Q_in_regs, "SplitKV implementation does not support Is_Q_in_regs");
     static_assert(!Ktraits_b::Share_Q_K_smem, "SplitKV implementation does not support Share_Q_K_smem");
     static_assert(Ktraits_a::kNThreads >= Ktraits_b::kNThreads,
@@ -133,16 +133,7 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
     const bool is_even_MN_b = params_b.cu_seqlens_q == nullptr && params_b.cu_seqlens_k == nullptr
         && params_b.seqlen_k % Ktraits_b::kBlockN == 0 && params_b.seqlen_q % Ktraits_b::kBlockM == 0;
 
-    // tbAssign buffer: [0..numSMs-1] = per-SM counters, [numSMs] = phase_a counter, [numSMs+1] = phase_b counter
-    auto numSMs = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    static int *tbAssign = nullptr;
-    static int tbAssign_size = 0;
-    if (tbAssign == nullptr || tbAssign_size < numSMs + 2) {
-        if (tbAssign != nullptr) cudaFree(tbAssign);
-        tbAssign_size = numSMs + 2;
-        cudaMalloc(&tbAssign, sizeof(int) * tbAssign_size);
-    }
-    cudaMemsetAsync(tbAssign, 0, sizeof(int) * (numSMs + 2), stream);
+    // tbAssign is passed in pre-zeroed from the caller.
 
     constexpr int num_threads = Ktraits_a::kNThreads;
     // blk_factor: how many virtual decode CTAs fit per physical CTA
@@ -188,7 +179,7 @@ void run_epd_fused_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, c
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<typename T, bool Is_causal_a, bool Is_causal_b, bool UseSplit_a, bool UseSplit_b>
-void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
+void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream, int *tbAssign, int numSMs) {
     constexpr static int Headdim = 128;
 
     // Phase B (decode): 1 warp, kBlockM=16, kBlockN=32 → 20 KB smem (non-split only)
@@ -206,12 +197,12 @@ void run_epd_fused_mha_fwd_hdim128(Flash_fwd_params &params_a, Flash_fwd_params 
         // A100/H100: standard FA2 prefill tiles, no performance penalty
         using traits_a = Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>;
         run_epd_fused_fwd<traits_a, traits_b, Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
-            params_a, params_b, stream);
+            params_a, params_b, stream, tbAssign, numSMs);
     } else {
         // A10G/L40: smaller prefill tiles to fit 2 CTAs in 100 KB
         using traits_a = Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>;
         run_epd_fused_fwd<traits_a, traits_b, Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
-            params_a, params_b, stream);
+            params_a, params_b, stream, tbAssign, numSMs);
     }
 }
 

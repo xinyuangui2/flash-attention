@@ -18,7 +18,7 @@
 
 namespace FLASH_NAMESPACE {
 
-void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream) {
+void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_b, cudaStream_t stream, int *tbAssign, int numSMs) {
     TORCH_CHECK(params_a.d == 128, "EPD fused kernel only supports head_dim=128, got ", params_a.d);
     TORCH_CHECK(params_b.d == 128, "EPD fused kernel only supports head_dim=128, got ", params_b.d);
     TORCH_CHECK(params_a.d == params_b.d);
@@ -34,7 +34,7 @@ void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_
                 BOOL_SWITCH(params_a.num_splits > 1 || params_a.block_table != nullptr, UseSplit_a, [&] {
                     run_epd_fused_mha_fwd_hdim128<cutlass::half_t,
                         Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
-                        params_a, params_b, stream);
+                        params_a, params_b, stream, tbAssign, numSMs);
                 });
             });
         });
@@ -44,7 +44,7 @@ void run_epd_fused_mha_fwd(Flash_fwd_params &params_a, Flash_fwd_params &params_
                 BOOL_SWITCH(params_a.num_splits > 1 || params_a.block_table != nullptr, UseSplit_a, [&] {
                     run_epd_fused_mha_fwd_hdim128<cutlass::bfloat16_t,
                         Is_causal_a, Is_causal_b, UseSplit_a, UseSplit_b>(
-                        params_a, params_b, stream);
+                        params_a, params_b, stream, tbAssign, numSMs);
                 });
             });
         });
